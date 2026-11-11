@@ -675,7 +675,11 @@ namespace MapleLib.WzLib
         {
             // WZ IV
             if (savingToPreferredWzVer == WzMapleVersion.UNKNOWN)
-                WzIv = WzTool.GetIvByMapleVersion(maplepLocalVersion); // get from local WzFile
+            {
+                // GETFROMZLZ and custom-IV files have no fixed IV for their version, so keep the one they were loaded with.
+                if (WzIv == null || (maplepLocalVersion != WzMapleVersion.GETFROMZLZ && maplepLocalVersion != WzMapleVersion.CUSTOM))
+                    WzIv = WzTool.GetIvByMapleVersion(maplepLocalVersion); // get from local WzFile
+            }
             else
                 WzIv = WzTool.GetIvByMapleVersion(savingToPreferredWzVer); // custom selected
 
