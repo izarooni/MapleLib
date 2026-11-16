@@ -100,6 +100,18 @@ namespace MapleLib.WzLib.MSFile
         public Stream BaseStream { get; private set; }
         public WzMsHeader Header { get; private set; }
         public List<WzMsEntry> Entries { get; private set; }
+
+        /// <summary>
+        /// The full entry name each image came from in <see cref="LoadAsWzFile"/> (e.g. "Skill/MobSkill/200.img"), since the
+        /// WzFile it returns holds every image at its root. Pass it to <see cref="Save"/> to write the images back to the same paths.
+        /// </summary>
+        public Dictionary<WzImage, string> ImageEntryNames { get; } = new(ReferenceEqualityComparer.Instance);
+
+        /// <summary>
+        /// Entries that aren't images (e.g. "Mob/pack_ignore.txt", a plain list of image names), decrypted, by entry name.
+        /// <see cref="LoadAsWzFile"/> leaves them out of the WzFile; pass them to Save to keep them in the pack.
+        /// </summary>
+        public List<KeyValuePair<string, byte[]>> NonImageEntries { get; } = [];
         private bool leaveOpen;
 
         #region Common
@@ -776,9 +788,17 @@ namespace MapleLib.WzLib.MSFile
 
             wzDir.wzFile = wzFile;
 
+            ImageEntryNames.Clear();
+            NonImageEntries.Clear();
             foreach (WzMsEntry entry in Entries)
             {
                 byte[] decryptedData = DecryptDataToArray(entry);
+                if (!entry.Name.EndsWith(".img", StringComparison.OrdinalIgnoreCase))
+                {
+                    // Not an image (e.g. pack_ignore.txt); parsing it as one would fail the whole pack.
+                    NonImageEntries.Add(new KeyValuePair<string, byte[]>(entry.Name, decryptedData));
+                    continue;
+                }
                 Stream decrypted = new MemoryStream(decryptedData, writable: false); // dont close this stream!
 
                 int lastSlashIndex = entry.Name.LastIndexOf('/'); // Mob/0100000.img
@@ -791,6 +811,7 @@ namespace MapleLib.WzLib.MSFile
                 wzImage.ParseImage();
                 //wzImage.Changed = true;
                 wzDir.AddImage(wzImage);
+                ImageEntryNames[wzImage] = entry.Name;
             }
             return wzFile;
         }
@@ -806,22 +827,15 @@ namespace MapleLib.WzLib.MSFile
         /// WzFile. Existing entries and header data will be replaced.</remarks>
         /// <param name="wzFile">The WzFile instance containing the directory and images to be processed into entries.</param>
         /// <param name="iv">The initialization vector used for encrypting image data when creating entries. Must not be null.</param>
-        private void CreateHeader(WzFile wzFile, byte[] iv)
+        private void CreateHeader(WzFile wzFile, byte[] iv, IReadOnlyDictionary<WzImage, string>? entryNames, IEnumerable<KeyValuePair<string, byte[]>>? nonImageEntries)
         {
             Random rng = new();
 
             this.Entries = [];
-            string category = Path.GetFileNameWithoutExtension(wzFile.Name);
+            string category = CategoryOf(wzFile.Name);
 
-            foreach (var wzImage in wzFile.WzDirectory.WzImages)
+            void Add(string entryName, byte[] data)
             {
-                using var ms = new MemoryStream();
-                using var writer = new WzBinaryWriter(ms, iv);
-                wzImage.SaveImage(writer, forceReadFromData:true);
-                byte[] data = ms.ToArray();
-
-                string entryName = category + "/" + wzImage.Name;
-
                 byte[] entryKey = new byte[16];
                 rng.NextBytes(entryKey);
 
@@ -830,12 +844,43 @@ namespace MapleLib.WzLib.MSFile
                 this.Entries.Add(entry);
             }
 
+            foreach (var wzImage in wzFile.WzDirectory.WzImages)
+            {
+                using var ms = new MemoryStream();
+                using var writer = new WzBinaryWriter(ms, iv);
+                wzImage.SaveImage(writer, forceReadFromData:true);
+                byte[] data = ms.ToArray();
+
+                // Keep the folder the image was loaded from ("Skill/MobSkill/"), with its current name (it may have been renamed).
+                string folder = entryNames != null && entryNames.TryGetValue(wzImage, out var original) && original.LastIndexOf('/') is var slash and >= 0
+                    ? original[..slash]
+                    : category;
+                Add(folder + "/" + wzImage.Name, data);
+            }
+
+            if (nonImageEntries != null)
+                foreach (var (name, data) in nonImageEntries)
+                    Add(name, data);
+
             string fileName_ = Path.GetFileName(this.originalFileName).ToLower();
             string saltStr = GenerateSalt(WzMsConstants.SaltMinLength, WzMsConstants.SaltMaxLength);
             string fileNameWithSalt = fileName_ + saltStr;
             Header = new WzMsHeader(originalFileName, saltStr, fileNameWithSalt, 0, WzMsConstants.SupportedVersion, Entries.Count, 0, 0);
 
             this.Header = new WzMsHeader(this.originalFileName, saltStr, fileNameWithSalt, 0, 2, this.Entries.Count, 0, 0);
+        }
+
+        /// <summary>
+        /// The category a pack's entries live under: its name without the extension or pack number
+        /// ("Mob_00000.wz" or "Mob_00000.ms" -> "Mob").
+        /// </summary>
+        internal static string CategoryOf(string fileName)
+        {
+            string stem = Path.GetFileNameWithoutExtension(fileName);
+            int underscore = stem.LastIndexOf('_');
+            return underscore > 0 && underscore < stem.Length - 1 && stem[(underscore + 1)..].All(char.IsAsciiDigit)
+                ? stem[..underscore]
+                : stem;
         }
 
         /// <summary>
@@ -872,14 +917,17 @@ namespace MapleLib.WzLib.MSFile
         /// <returns>A Stream positioned at the beginning, containing the saved and encrypted BMS file data.</returns>
         /// <exception cref="InvalidOperationException">Thrown if the Header property is already present, indicating that this instance has already been used for
         /// saving. Create a new WzMsFile instance to perform another save operation.</exception>
-        public Stream Save(WzFile wzFile)
+        /// <param name="entryNames">Each image's entry name as loaded (<see cref="ImageEntryNames"/>), so images keep their
+        /// folders; images not in it go under the pack's category ("Mob" for Mob_00000).</param>
+        /// <param name="nonImageEntries">Entries to write unchanged after the images (<see cref="NonImageEntries"/>).</param>
+        public Stream Save(WzFile wzFile, IReadOnlyDictionary<WzImage, string>? entryNames = null, IEnumerable<KeyValuePair<string, byte[]>>? nonImageEntries = null)
         {
             byte[] iv = WzTool.GetIvByMapleVersion(WzMapleVersion.BMS);
             
             if (this.Header != null)
                 throw new InvalidOperationException("Cannot save when Header is already present. Create a new WzMsFile instance for saving.");
 
-            CreateHeader(wzFile, iv);
+            CreateHeader(wzFile, iv, entryNames, nonImageEntries);
 
             if (this.Entries == null || this.Entries.Count == 0 || this.Header == null)
                 return this.BaseStream;
